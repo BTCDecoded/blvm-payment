@@ -17,8 +17,26 @@ use tracing::{debug, info, warn};
 ///
 /// Uses the RPC writer so v0 and v1 programs include the push-length byte.
 fn address_to_script_pubkey(address: &str) -> Result<Vec<u8>, PaymentError> {
-    blvm_node::rpc::rawtx::address_string_to_script_pubkey(address)
-        .map_err(|e| PaymentError::ProcessingError(e.to_string()))
+    use blvm_protocol::types::Network;
+    // A manifest address may be for any chain. The parser checks the address
+    // against one chain, so try mainnet, then the testnet family, then regtest.
+    let mut mismatch = None;
+    for network in [Network::Mainnet, Network::Testnet, Network::Regtest] {
+        match blvm_node::rpc::rawtx::address_string_to_script_pubkey(address, network) {
+            Ok(script) => return Ok(script),
+            Err(error) => {
+                let message = error.to_string();
+                if message.contains("does not match this node") {
+                    mismatch = Some(message);
+                    continue;
+                }
+                return Err(PaymentError::ProcessingError(message));
+            }
+        }
+    }
+    Err(PaymentError::ProcessingError(
+        mismatch.unwrap_or_else(|| "invalid address".to_string()),
+    ))
 }
 
 /// Payment error types
