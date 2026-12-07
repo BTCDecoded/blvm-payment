@@ -20,11 +20,11 @@ name = "blvm_payment"
 path = "src/lib.rs"
 
 [dependencies]
-blvm-node = { version = ">=0.1, <1", features = ["sled", "bip70-http", "ctv"] }
-blvm-protocol = { version = ">=0.1, <1" }
-blvm-secp256k1 = { version = ">=0.1, <1" }
-blvm-sdk = { version = ">=0.1, <1", default-features = false, features = ["node"] }
-blvm-sdk-macros = { version = ">=0.1, <1" }
+blvm-node = { version = "0.1", features = ["sled", "bip70-http", "ctv"] }
+blvm-protocol = { version = "0.1" }
+blvm-secp256k1 = { version = "0.1" }
+blvm-sdk = { version = "0.1", default-features = false, features = ["node"] }
+blvm-sdk-macros = { version = "0.1" }
 
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync"] }
 serde = { version = "=1.0.228", features = ["derive"] }
