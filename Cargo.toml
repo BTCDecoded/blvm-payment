@@ -20,7 +20,7 @@ name = "blvm_payment"
 path = "src/lib.rs"
 
 [dependencies]
-blvm-node = { version = "0.1", features = ["sled", "bip70-http", "ctv"] }
+blvm-node = { version = "0.3", features = ["heed3", "bip70-http", "ctv"] }
 blvm-protocol = { version = "0.1" }
 blvm-secp256k1 = { version = "0.1" }
 blvm-sdk = { version = "0.1", default-features = false, features = ["node"] }

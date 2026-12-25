@@ -1,5 +1,7 @@
 //! Tests for BIP70 Payment Protocol Handler
 
+mod common;
+
 use blvm_node::config::PaymentConfig;
 use blvm_node::network::protocol::{
     GetPaymentRequestMessage, PaymentACKMessage, PaymentMessage, PaymentRequestMessage,
@@ -138,26 +140,47 @@ fn test_validate_payment_ack_message() {
     use blvm_protocol::payment::PaymentACK;
 
     let payment = create_test_payment();
-    let payment_ack = PaymentACK {
+    let unsigned = PaymentACK {
         payment: payment.clone(),
         memo: Some("Payment received".to_string()),
         signature: None,
     };
-
-    let msg = PaymentACKMessage {
-        payment_ack: payment_ack.clone(),
+    let unsigned_msg = PaymentACKMessage {
+        payment_ack: unsigned,
         payment_id: vec![],
         merchant_signature: vec![],
     };
+    assert!(
+        validate_payment_ack_message(&unsigned_msg, &[]).is_err(),
+        "unsigned ACK must be rejected"
+    );
 
-    assert!(validate_payment_ack_message(&msg, &[]).is_ok());
+    let key = common::test_secp256k1_scalar_one();
+    let mut signed = PaymentACK {
+        payment,
+        memo: Some("Payment received".to_string()),
+        signature: None,
+    };
+    signed.sign(&key).expect("sign ACK");
+    let (_sig_hex, pubkey_hex) = common::ecdsa_compact_sig_hex_and_pubkey_hex(&key, &[0u8; 32]);
+    let pubkey = hex::decode(pubkey_hex).expect("merchant pubkey");
+    let signed_msg = PaymentACKMessage {
+        payment_ack: signed.clone(),
+        payment_id: vec![],
+        merchant_signature: vec![],
+    };
+    assert!(validate_payment_ack_message(&signed_msg, &pubkey).is_ok());
 
     let bad = PaymentACKMessage {
-        payment_ack,
+        payment_ack: PaymentACK {
+            payment: signed.payment,
+            memo: signed.memo,
+            signature: None,
+        },
         payment_id: vec![],
         merchant_signature: vec![1, 2, 3],
     };
-    let bad_result = validate_payment_ack_message(&bad, &[0x02; 33]);
+    let bad_result = validate_payment_ack_message(&bad, &pubkey);
     assert!(
         bad_result.is_err(),
         "garbage signature accepted: {bad_result:?}"

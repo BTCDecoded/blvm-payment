@@ -563,6 +563,60 @@ impl PaymentStateMachine {
         Ok(())
     }
 
+    /// Module binding stored on a module payment request, if this id is one.
+    ///
+    /// Paid GetModule matches `module_name`, `module_hash`, and `amount_sats`
+    /// from `getpaymentstate`. A request without merchant module metadata
+    /// returns `None`.
+    pub async fn payment_request_binding(
+        &self,
+        payment_request_id: &str,
+    ) -> Result<Option<(String, String, u64)>, PaymentError> {
+        let request = self
+            .payment_processor
+            .get_payment_request(payment_request_id)
+            .await?;
+        let Some(merchant_data) = request.payment_details.merchant_data.as_ref() else {
+            return Ok(None);
+        };
+        let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(merchant_data) else {
+            return Ok(None);
+        };
+        if metadata
+            .get("payment_type")
+            .and_then(|value| value.as_str())
+            != Some("module_payment")
+        {
+            return Ok(None);
+        }
+        let Some(module_name) = metadata
+            .get("module_name")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+        else {
+            return Ok(None);
+        };
+        let Some(module_hash) = metadata
+            .get("module_hash")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+        else {
+            return Ok(None);
+        };
+        let amount_sats = metadata
+            .get("price_sats")
+            .and_then(|value| value.as_u64())
+            .unwrap_or_else(|| {
+                request
+                    .payment_details
+                    .outputs
+                    .iter()
+                    .filter_map(|output| output.amount)
+                    .sum()
+            });
+        Ok(Some((module_name, module_hash, amount_sats)))
+    }
+
     /// Total output amount (satoshis) for a stored payment request.
     pub async fn payment_request_amount_sats(
         &self,
