@@ -8,9 +8,13 @@ mod common;
 use blvm_node::config::PaymentConfig;
 use blvm_node::module::registry::manifest::{ModuleManifest, PaymentSection};
 use blvm_payment::engine::processor::{PaymentError, PaymentProcessor};
+use blvm_payment::engine::rpc::PaymentRpc;
+use blvm_payment::engine::state_machine::PaymentStateMachine;
 use blvm_protocol::address::{BitcoinAddress, Network};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Helper to create valid test addresses
 fn create_test_addresses() -> (String, String) {
@@ -387,4 +391,47 @@ async fn test_module_payment_request_different_prices() {
             "Node amount incorrect for price {price}"
         );
     }
+}
+
+#[tokio::test]
+async fn getpaymentstate_returns_module_binding_fields() {
+    let config = PaymentConfig::default();
+    let processor =
+        Arc::new(PaymentProcessor::new(config).expect("Failed to create payment processor"));
+    let state_machine = Arc::new(PaymentStateMachine::new(Arc::clone(&processor)));
+    let rpc = PaymentRpc::with_state_machine(Arc::clone(&state_machine));
+
+    let (author_addr, commons_addr) = create_test_addresses();
+    let manifest_a = create_manifest_with_payment("mod-a", 100_000, &author_addr, &commons_addr);
+    let manifest_b = create_manifest_with_payment("mod-b", 50_000, &author_addr, &commons_addr);
+    let hash_a = [0x11u8; 32];
+    let hash_b = [0x22u8; 32];
+    let node_script = vec![0x51, 0x00];
+
+    let (payment_a, _) = state_machine
+        .create_module_payment_request(&manifest_a, &hash_a, node_script.clone(), None, false)
+        .await
+        .expect("module A payment");
+    let (payment_b, _) = state_machine
+        .create_module_payment_request(&manifest_b, &hash_b, node_script, None, false)
+        .await
+        .expect("module B payment");
+
+    let state_a = rpc
+        .get_payment_state(&json!([payment_a]))
+        .await
+        .expect("getpaymentstate A");
+    assert_eq!(state_a["module_name"], "mod-a");
+    assert_eq!(state_a["module_hash"], hex::encode(hash_a));
+    assert_eq!(state_a["amount_sats"], 100_000);
+    assert_eq!(state_a["amount"], 100_000);
+
+    let state_b = rpc
+        .get_payment_state(&json!([payment_b]))
+        .await
+        .expect("getpaymentstate B");
+    assert_eq!(state_b["module_name"], "mod-b");
+    assert_eq!(state_b["module_hash"], hex::encode(hash_b));
+    assert_eq!(state_b["amount_sats"], 50_000);
+    assert_ne!(state_a["module_name"], state_b["module_name"]);
 }

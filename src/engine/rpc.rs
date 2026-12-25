@@ -299,7 +299,7 @@ impl PaymentRpc {
             }
         };
 
-        Ok(state_json)
+        Ok(attach_payment_binding(&state_machine, &payment_request_id, state_json).await)
     }
 
     /// Verify an on-chain payment against node state (path 3 / mesh adapters).
@@ -1355,6 +1355,24 @@ pub trait PaymentTxLookup: Send + Sync {
 enum TxChainState {
     InMempool,
     Confirmed { confirmations: u32 },
+}
+
+async fn attach_payment_binding(
+    state_machine: &PaymentStateMachine,
+    payment_request_id: &str,
+    mut state_json: Value,
+) -> Value {
+    if let Ok(Some((module_name, module_hash, amount_sats))) = state_machine
+        .payment_request_binding(payment_request_id)
+        .await
+        && let Some(object) = state_json.as_object_mut()
+    {
+        object.insert("module_name".into(), json!(module_name));
+        object.insert("module_hash".into(), json!(module_hash));
+        object.insert("amount_sats".into(), json!(amount_sats));
+        object.insert("amount".into(), json!(amount_sats));
+    }
+    state_json
 }
 
 fn decode_tx_hash(hex_str: &str) -> Result<blvm_node::Hash, PaymentError> {
