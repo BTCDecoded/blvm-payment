@@ -189,14 +189,21 @@ jobs:
 
       - name: Install cross (aarch64 Linux)
         if: matrix.use_cross
-        run: cargo install cross --locked
+        run: |
+          cargo install cross --locked
+          # Job-local HOME leaves cargo's bin off PATH when rustup is already
+          # installed: dtolnay only writes CARGO_HOME/bin to GITHUB_PATH when it
+          # installs rustup. Call the installed binary by path.
+          CROSS_BIN="${CARGO_HOME:-$HOME/.cargo}/bin/cross"
+          test -x "$CROSS_BIN"
+          echo "CROSS_BIN=$CROSS_BIN" >> "$GITHUB_ENV"
 
       - name: Build (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }}
+            "$CROSS_BIN" build --release --target ${{ matrix.target }}
           else
             cargo build --release --target ${{ matrix.target }}
           fi
