@@ -130,7 +130,10 @@ jobs:
             binary_suffix: ""
             use_cross: false
           - target: aarch64-unknown-linux-gnu
-            runs_on: [self-hosted, Linux, X64, builds]
+            # thoth-builds has the builds label; its cross image then links with
+            # -fuse-ld=mold and collect2 cannot find ld. The rust label is the
+            # workstation runners that already produce this aarch64 binary.
+            runs_on: [self-hosted, Linux, X64, rust]
             artifact_name: blvm-payment-aarch64-linux
             binary_suffix: ""
             use_cross: true
