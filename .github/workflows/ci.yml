@@ -79,6 +79,22 @@ jobs:
         with:
           operation: restore
 
+      # Cache restore can copy an aws-lc-sys extract that still has .cargo-ok
+      # while builder/ is empty. Cargo then skips unpack and the build script
+      # fails with ENOENT on builder/main.rs. Drop .cargo-ok so cargo unpacks
+      # the crate tarball again.
+      - name: Repair incomplete aws-lc-sys extract (Linux)
+        run: |
+          for src in "$HOME/.cargo/registry/src/"*/aws-lc-sys-*; do
+            [ -d "$src" ] || continue
+            if [ ! -f "$src/builder/main.rs" ]; then
+              echo "Incomplete aws-lc-sys extract at $src"
+              if [ -f "$src/.cargo-ok" ]; then
+                unlink "$src/.cargo-ok"
+              fi
+            fi
+          done
+
       - name: Install Rust (Linux self-hosted)
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
         with:
@@ -160,29 +176,38 @@ jobs:
       - name: Job-local HOME (Linux; avoid rustc ETXTBSY on shared rustup installs)
         if: runner.os == 'Linux'
         run: |
-          HOME_DIR="${RUNNER_TEMP}/blvm-payment-ci-home"
-          BROKEN="${HOME_DIR}/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/aws-lc-sys-0.48.0"
-          # A previous job can leave the crate directory without its sources.
-          # Cargo then treats the extract as present and the build script fails.
-          if [ -d "$BROKEN" ] && [ ! -f "$BROKEN/builder/main.rs" ]; then
-            HOME_DIR="${RUNNER_TEMP}/blvm-payment-ci-home-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-            echo "CARGO_CACHE_SKIP=1" >> "$GITHUB_ENV"
-          fi
-          mkdir -p "$HOME_DIR"
-          echo "HOME=${HOME_DIR}" >> "$GITHUB_ENV"
+          mkdir -p "${RUNNER_TEMP}/blvm-payment-ci-home"
+          echo "HOME=${RUNNER_TEMP}/blvm-payment-ci-home" >> "$GITHUB_ENV"
 
       - name: Cache bind env (Linux self-hosted)
-        if: runner.os == 'Linux' && env.CARGO_CACHE_SKIP != '1'
+        if: runner.os == 'Linux'
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main
         with:
           operation: bind-env
           cache-key: ${{ needs.setup.outputs.cache-key }}-${{ matrix.target }}
 
       - name: Restore Cargo cache (Linux self-hosted)
-        if: runner.os == 'Linux' && env.CARGO_CACHE_SKIP != '1'
+        if: runner.os == 'Linux'
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main
         with:
           operation: restore
+
+      # Cache restore can copy an aws-lc-sys extract that still has .cargo-ok
+      # while builder/ is empty. Cargo then skips unpack and the build script
+      # fails with ENOENT on builder/main.rs. Drop .cargo-ok so cargo unpacks
+      # the crate tarball again.
+      - name: Repair incomplete aws-lc-sys extract (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          for src in "$HOME/.cargo/registry/src/"*/aws-lc-sys-*; do
+            [ -d "$src" ] || continue
+            if [ ! -f "$src/builder/main.rs" ]; then
+              echo "Incomplete aws-lc-sys extract at $src"
+              if [ -f "$src/.cargo-ok" ]; then
+                unlink "$src/.cargo-ok"
+              fi
+            fi
+          done
 
       - name: Install Rust (Linux self-hosted)
         if: runner.os == 'Linux'
