@@ -12,6 +12,15 @@ use blvm_protocol::payment::PaymentOutput;
 pub use blvm_protocol::payment::{
     CovenantProof, SettlementStatus, TemplateInput, TemplateOutput, TransactionTemplate,
 };
+/// P2P `paymentproof` body. The funding outpoint lives here so the node
+/// message stays the published four-field struct. Old proofs fail decode.
+#[cfg(feature = "ctv")]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FundedCovenantProof {
+    pub funding_txid: Hash,
+    pub funding_vout: u32,
+    pub proof: CovenantProof,
+}
 
 /// CTV Covenant Engine
 pub struct CovenantEngine;

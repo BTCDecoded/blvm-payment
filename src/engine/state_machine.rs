@@ -578,7 +578,6 @@ impl PaymentStateMachine {
             if let Some(api) = api {
                 use blvm_node::network::protocol::{ProtocolMessage, ProtocolParser};
 
-                let proof_bytes = bincode::serialize(&covenant_proof).unwrap_or_default();
                 let (funding_txid, funding_vout) = match &state {
                     PaymentState::CovenantFunded {
                         funding_txid,
@@ -587,13 +586,18 @@ impl PaymentStateMachine {
                     } => (*funding_txid, *funding_vout),
                     _ => ([0u8; 32], 0),
                 };
+                let proof_bytes =
+                    bincode::serialize(&crate::engine::covenant::FundedCovenantProof {
+                        funding_txid,
+                        funding_vout,
+                        proof: covenant_proof.clone(),
+                    })
+                    .unwrap_or_default();
                 let payment_proof_msg = blvm_node::network::protocol::PaymentProofMessage {
                     request_id: 0,
                     payment_request_id: payment_request_id.to_string(),
                     covenant_proof: proof_bytes,
                     transaction_template: None,
-                    funding_txid,
-                    funding_vout,
                 };
 
                 let protocol_msg = ProtocolMessage::PaymentProof(payment_proof_msg);

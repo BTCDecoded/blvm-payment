@@ -39,7 +39,9 @@ pub use reorg_handler::PaymentReorgHandler;
 pub use http::handle_payment_routes;
 
 #[cfg(feature = "ctv")]
-pub use covenant::{CovenantEngine, CovenantProof, SettlementStatus, TransactionTemplate};
+pub use covenant::{
+    CovenantEngine, CovenantProof, FundedCovenantProof, SettlementStatus, TransactionTemplate,
+};
 
 #[cfg(feature = "ctv")]
 pub use vault::{VaultConfig, VaultEngine, VaultLifecycle, VaultState};

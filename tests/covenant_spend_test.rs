@@ -5,6 +5,7 @@
 use blvm_node::config::PaymentConfig;
 use blvm_node::network::protocol::{PaymentProofMessage, ProtocolMessage, ProtocolParser};
 use blvm_node::{OutPoint, UTXO};
+use blvm_payment::engine::covenant::FundedCovenantProof;
 use blvm_payment::engine::p2p::handle_payment_proof;
 use blvm_payment::engine::processor::PaymentProcessor;
 use blvm_payment::engine::reorg_handler::PaymentReorgHandler;
@@ -179,10 +180,13 @@ async fn paymentproof_receive_runs_the_funded_output_verifier() {
     let message = ProtocolMessage::PaymentProof(PaymentProofMessage {
         request_id: 0,
         payment_request_id: payment_id.clone(),
-        covenant_proof: bincode::serialize(&proof).unwrap(),
+        covenant_proof: bincode::serialize(&FundedCovenantProof {
+            funding_txid: txid,
+            funding_vout: 0,
+            proof,
+        })
+        .unwrap(),
         transaction_template: None,
-        funding_txid: txid,
-        funding_vout: 0,
     });
     let wire = ProtocolParser::serialize_message(&message).unwrap();
     let result = handle_payment_proof(&wire, &rpc).await.unwrap();

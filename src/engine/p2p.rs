@@ -3,6 +3,8 @@
 //! Handles incoming BIP70 messages from the P2P network.
 //! Uses unified PaymentProcessor for transport-agnostic payment processing.
 
+#[cfg(feature = "ctv")]
+use crate::engine::covenant::FundedCovenantProof;
 use crate::engine::processor::PaymentProcessor;
 #[cfg(feature = "ctv")]
 use crate::engine::rpc::PaymentRpc;
@@ -13,8 +15,6 @@ use blvm_node::network::protocol::{
     GetPaymentRequestMessage, PaymentACKMessage, PaymentMessage, PaymentRequestMessage,
 };
 use blvm_protocol::payment::Bip70Error;
-#[cfg(feature = "ctv")]
-use blvm_protocol::payment::CovenantProof;
 use hex;
 #[cfg(feature = "ctv")]
 use serde_json::json;
@@ -126,18 +126,20 @@ pub fn validate_payment_request_message(msg: &PaymentRequestMessage) -> Result<(
 #[cfg(feature = "ctv")]
 pub async fn handle_payment_proof(payload: &[u8], rpc: &PaymentRpc) -> Result<serde_json::Value> {
     let message = parse_payment_proof_message(payload)?;
-    let proof: CovenantProof = bincode::deserialize(&message.covenant_proof)
-        .map_err(|error| anyhow::anyhow!("payment proof is not a covenant proof: {error}"))?;
-    if proof.payment_request_id != message.payment_request_id {
+    let funded: FundedCovenantProof =
+        bincode::deserialize(&message.covenant_proof).map_err(|error| {
+            anyhow::anyhow!("payment proof is not a funded covenant proof: {error}")
+        })?;
+    if funded.proof.payment_request_id != message.payment_request_id {
         return Err(anyhow::anyhow!(
             "payment proof request id does not match the message"
         ));
     }
-    let txid_hex = blvm_node::storage::hashing::hash_to_rpc_hex(&message.funding_txid);
+    let txid_hex = blvm_node::storage::hashing::hash_to_rpc_hex(&funded.funding_txid);
     rpc.verify_covenant_proof(&json!([
         message.payment_request_id,
         txid_hex,
-        message.funding_vout
+        funded.funding_vout
     ]))
     .await
     .map_err(|error| anyhow::anyhow!("{error}"))
