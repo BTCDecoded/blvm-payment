@@ -99,6 +99,14 @@ jobs:
       - name: test
         run: cargo test --all-targets
 
+      # Default includes `ctv`. Payment requests and on-chain verify must also
+      # build and pass with CTV off.
+      - name: clippy (no ctv)
+        run: cargo clippy --all-targets --no-default-features --features bip70-http -- -D warnings
+
+      - name: test (no ctv)
+        run: cargo test --all-targets --no-default-features --features bip70-http
+
       - name: Save Cargo cache (Linux self-hosted)
         if: always()
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main
@@ -152,18 +160,26 @@ jobs:
       - name: Job-local HOME (Linux; avoid rustc ETXTBSY on shared rustup installs)
         if: runner.os == 'Linux'
         run: |
-          mkdir -p "${RUNNER_TEMP}/blvm-payment-ci-home"
-          echo "HOME=${RUNNER_TEMP}/blvm-payment-ci-home" >> "$GITHUB_ENV"
+          HOME_DIR="${RUNNER_TEMP}/blvm-payment-ci-home"
+          BROKEN="${HOME_DIR}/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/aws-lc-sys-0.48.0"
+          # A previous job can leave the crate directory without its sources.
+          # Cargo then treats the extract as present and the build script fails.
+          if [ -d "$BROKEN" ] && [ ! -f "$BROKEN/builder/main.rs" ]; then
+            HOME_DIR="${RUNNER_TEMP}/blvm-payment-ci-home-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            echo "CARGO_CACHE_SKIP=1" >> "$GITHUB_ENV"
+          fi
+          mkdir -p "$HOME_DIR"
+          echo "HOME=${HOME_DIR}" >> "$GITHUB_ENV"
 
       - name: Cache bind env (Linux self-hosted)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.CARGO_CACHE_SKIP != '1'
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main
         with:
           operation: bind-env
           cache-key: ${{ needs.setup.outputs.cache-key }}-${{ matrix.target }}
 
       - name: Restore Cargo cache (Linux self-hosted)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.CARGO_CACHE_SKIP != '1'
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main
         with:
           operation: restore

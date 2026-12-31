@@ -7,6 +7,8 @@
 //! - Settlement monitoring
 //! - Instant proof (not instant settlement) functionality
 
+#![cfg(feature = "ctv")]
+
 use blvm_node::config::PaymentConfig;
 use blvm_payment::engine::processor::PaymentProcessor;
 use blvm_payment::engine::settlement::SettlementMonitor;
@@ -14,6 +16,13 @@ use blvm_payment::engine::state_machine::{PaymentState, PaymentStateMachine};
 use blvm_protocol::payment::PaymentOutput;
 use std::sync::Arc;
 use tempfile::TempDir;
+
+mod support;
+use support::stub_node_api::MockNodeAPI;
+
+fn with_active_ctv(state_machine: &PaymentStateMachine) {
+    state_machine.set_node_api(Arc::new(MockNodeAPI::active()));
+}
 
 /// Helper to create test payment outputs
 fn create_test_outputs() -> Vec<PaymentOutput> {
@@ -81,6 +90,7 @@ async fn test_covenant_proof_creation() {
     let processor =
         Arc::new(PaymentProcessor::new(config).expect("Failed to create payment processor"));
     let state_machine = Arc::new(PaymentStateMachine::new(processor));
+    with_active_ctv(&state_machine);
 
     let outputs = create_test_outputs();
 
@@ -280,6 +290,7 @@ async fn test_instant_proof_functionality() {
     let processor =
         Arc::new(PaymentProcessor::new(config).expect("Failed to create payment processor"));
     let state_machine = Arc::new(PaymentStateMachine::new(processor));
+    with_active_ctv(&state_machine);
 
     let outputs = create_test_outputs();
 
@@ -346,6 +357,7 @@ async fn test_create_covenant_proof_for_existing_payment() {
     let processor =
         Arc::new(PaymentProcessor::new(config).expect("Failed to create payment processor"));
     let state_machine = Arc::new(PaymentStateMachine::new(processor));
+    with_active_ctv(&state_machine);
 
     let outputs = create_test_outputs();
 

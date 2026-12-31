@@ -13,7 +13,9 @@ use blvm_protocol::payment::PaymentOutput;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use tracing::{debug, info, warn};
+#[cfg(feature = "ctv")]
+use tracing::debug;
+use tracing::{info, warn};
 
 /// Payment state in the state machine
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +34,14 @@ pub enum PaymentState {
         #[cfg(feature = "ctv")]
         covenant_proof: CovenantProof,
         broadcast_peers: Vec<SocketAddr>,
+    },
+    /// Confirmed bare CTV output matches the stored covenant.
+    #[cfg(feature = "ctv")]
+    CovenantFunded {
+        request_id: String,
+        covenant_proof: CovenantProof,
+        funding_txid: Hash,
+        funding_vout: u32,
     },
     /// Transaction in mempool (settlement pending)
     InMempool { request_id: String, tx_hash: Hash },
@@ -78,6 +88,26 @@ pub struct PaymentStateMachine {
     /// Node API used to send payment-proof bytes to a peer.
     #[cfg(feature = "ctv")]
     network_sender: Arc<std::sync::Mutex<Option<Arc<dyn blvm_node::module::traits::NodeAPI>>>>,
+    /// Merchant outputs kept after the stored request is rewritten to the CTV funding output.
+    #[cfg(feature = "ctv")]
+    merchant_outputs: Arc<Mutex<HashMap<String, Vec<PaymentOutput>>>>,
+    /// Issuance facts for a covenant payment: script, fee, and customer-facing amount.
+    #[cfg(feature = "ctv")]
+    covenant_issuance: Arc<Mutex<HashMap<String, CovenantIssuance>>>,
+    /// Funding outpoints already accepted for a payment.
+    #[cfg(feature = "ctv")]
+    accepted_outpoints: Arc<Mutex<HashMap<(Hash, u32), String>>>,
+}
+
+/// Facts returned when a CTV payment request is issued.
+#[cfg(feature = "ctv")]
+#[derive(Debug, Clone)]
+pub struct CovenantIssuance {
+    pub merchant_outputs: Vec<PaymentOutput>,
+    pub covenant_script: Vec<u8>,
+    pub template_hash: blvm_node::Hash,
+    pub spend_fee: u64,
+    pub customer_amount: u64,
 }
 
 impl PaymentStateMachine {
@@ -103,6 +133,12 @@ impl PaymentStateMachine {
             congestion_manager: None, // Will be initialized with mempool/storage if needed
             #[cfg(feature = "ctv")]
             network_sender: Arc::new(std::sync::Mutex::new(None)), // Set by NetworkManager
+            #[cfg(feature = "ctv")]
+            merchant_outputs: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(feature = "ctv")]
+            covenant_issuance: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(feature = "ctv")]
+            accepted_outpoints: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -113,6 +149,128 @@ impl PaymentStateMachine {
             .network_sender
             .lock()
             .expect("payment state machine network_sender mutex poisoned") = Some(api);
+    }
+
+    /// CTV issuance and vault/pool/batch refuse unless this node reports CTV active.
+    #[cfg(feature = "ctv")]
+    pub async fn require_ctv_active(
+        &self,
+    ) -> Result<blvm_node::module::traits::CtvPaymentContext, PaymentError> {
+        let api = self
+            .network_sender
+            .lock()
+            .expect("payment state machine network_sender mutex poisoned")
+            .clone()
+            .ok_or_else(|| {
+                PaymentError::ProcessingError("CTV payment context unavailable".to_string())
+            })?;
+        let context = api.get_ctv_payment_context().await.map_err(|err| {
+            PaymentError::ProcessingError(format!("CTV payment context unavailable: {err}"))
+        })?;
+        if !context.ctv_active {
+            return Err(PaymentError::ProcessingError(
+                "CTV is not active on this node".to_string(),
+            ));
+        }
+        Ok(context)
+    }
+
+    /// Issuance facts for a covenant payment, if that request was issued.
+    #[cfg(feature = "ctv")]
+    pub fn covenant_issuance(&self, payment_id: &str) -> Option<CovenantIssuance> {
+        self.covenant_issuance
+            .lock()
+            .unwrap()
+            .get(payment_id)
+            .cloned()
+    }
+
+    /// Node API installed for chain reads. `None` when the module has no node.
+    #[cfg(feature = "ctv")]
+    pub fn node_api(&self) -> Option<Arc<dyn blvm_node::module::traits::NodeAPI>> {
+        self.network_sender
+            .lock()
+            .expect("payment state machine network_sender mutex poisoned")
+            .clone()
+    }
+
+    /// Stored covenant for a payment, if issuance already ran.
+    #[cfg(feature = "ctv")]
+    pub fn stored_covenant(&self, payment_id: &str) -> Option<CovenantProof> {
+        match self.states.lock().unwrap().get(payment_id) {
+            Some(PaymentState::ProofCreated { covenant_proof, .. })
+            | Some(PaymentState::ProofBroadcast { covenant_proof, .. })
+            | Some(PaymentState::CovenantFunded { covenant_proof, .. }) => {
+                Some(covenant_proof.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Record a verified funding outpoint. The same outpoint cannot fund two payments.
+    #[cfg(feature = "ctv")]
+    pub fn record_covenant_funded(
+        &self,
+        payment_id: &str,
+        covenant_proof: CovenantProof,
+        funding_txid: Hash,
+        funding_vout: u32,
+    ) -> Result<(), PaymentError> {
+        let mut accepted = self.accepted_outpoints.lock().unwrap();
+        if let Some(existing) = accepted.get(&(funding_txid, funding_vout))
+            && existing != payment_id
+        {
+            return Err(PaymentError::ProcessingError(
+                "funding outpoint already accepted".to_string(),
+            ));
+        }
+        accepted.insert((funding_txid, funding_vout), payment_id.to_string());
+        self.states.lock().unwrap().insert(
+            payment_id.to_string(),
+            PaymentState::CovenantFunded {
+                request_id: payment_id.to_string(),
+                covenant_proof,
+                funding_txid,
+                funding_vout,
+            },
+        );
+        Ok(())
+    }
+
+    /// True when this outpoint was already accepted for any payment.
+    #[cfg(feature = "ctv")]
+    pub fn outpoint_accepted(&self, funding_txid: &Hash, funding_vout: u32) -> bool {
+        self.accepted_outpoints
+            .lock()
+            .unwrap()
+            .contains_key(&(*funding_txid, funding_vout))
+    }
+
+    /// Funding coin left the UTXO table. Return to `proof_created` and drop the outpoint.
+    #[cfg(feature = "ctv")]
+    pub fn clear_covenant_funded(&self, payment_id: &str) -> Result<(), PaymentError> {
+        let mut states = self.states.lock().unwrap();
+        let Some(PaymentState::CovenantFunded {
+            covenant_proof,
+            funding_txid,
+            funding_vout,
+            ..
+        }) = states.get(payment_id).cloned()
+        else {
+            return Ok(());
+        };
+        self.accepted_outpoints
+            .lock()
+            .unwrap()
+            .remove(&(funding_txid, funding_vout));
+        states.insert(
+            payment_id.to_string(),
+            PaymentState::ProofCreated {
+                request_id: payment_id.to_string(),
+                covenant_proof,
+            },
+        );
+        Ok(())
     }
 
     /// Create payment state machine with storage
@@ -153,6 +311,9 @@ impl PaymentStateMachine {
             pool_engine,
             congestion_manager: None, // Will be initialized with mempool/storage if needed
             network_sender: Arc::new(std::sync::Mutex::new(None)), // Set by NetworkManager
+            merchant_outputs: Arc::new(Mutex::new(HashMap::new())),
+            covenant_issuance: Arc::new(Mutex::new(HashMap::new())),
+            accepted_outpoints: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -212,6 +373,12 @@ impl PaymentStateMachine {
         merchant_data: Option<Vec<u8>>,
         create_covenant: bool,
     ) -> Result<(String, Option<CovenantProof>), PaymentError> {
+        #[cfg(feature = "ctv")]
+        if create_covenant {
+            self.require_ctv_active().await?;
+            crate::engine::covenant::CovenantEngine::require_merchant_outputs(&outputs)?;
+        }
+
         // Create payment request using payment processor
         let payment_request = self
             .payment_processor
@@ -237,25 +404,17 @@ impl PaymentStateMachine {
 
         info!("Payment request created: {}", payment_id);
 
-        // Create CTV covenant proof if requested
+        // Create CTV covenant proof if requested. A failed covenant fails the call.
         let covenant_proof = if create_covenant {
             #[cfg(feature = "ctv")]
             {
-                match self.create_covenant_proof(&payment_id).await {
-                    Ok(proof) => {
-                        info!("CTV covenant proof created for payment: {}", payment_id);
-                        Some(proof)
-                    }
-                    Err(e) => {
-                        warn!("Failed to create CTV covenant proof: {}", e);
-                        None
-                    }
-                }
+                Some(self.create_covenant_proof(&payment_id).await?)
             }
             #[cfg(not(feature = "ctv"))]
             {
-                warn!("CTV feature not enabled, cannot create covenant proof");
-                None
+                return Err(PaymentError::FeatureNotEnabled(
+                    "CTV covenant requires --features ctv".to_string(),
+                ));
             }
         } else {
             None
@@ -279,6 +438,7 @@ impl PaymentStateMachine {
     ) -> Result<CovenantProof, PaymentError> {
         #[cfg(not(feature = "ctv"))]
         {
+            let _ = payment_request_id;
             Err(PaymentError::FeatureNotEnabled(
                 "CTV covenant requires --features ctv".to_string(),
             ))
@@ -286,18 +446,63 @@ impl PaymentStateMachine {
 
         #[cfg(feature = "ctv")]
         {
+            let context = self.require_ctv_active().await?;
+
             // Get payment request
             let payment_request = self
                 .payment_processor
                 .get_payment_request(payment_request_id)
                 .await?;
 
-            // Create covenant proof from payment outputs
+            let merchant_outputs = self
+                .merchant_outputs
+                .lock()
+                .unwrap()
+                .get(payment_request_id)
+                .cloned()
+                .unwrap_or_else(|| payment_request.payment_details.outputs.clone());
+            let merchant_sum = crate::engine::covenant::CovenantEngine::require_merchant_outputs(
+                &merchant_outputs,
+            )?;
+
+            // Create covenant proof from merchant outputs. Dummy prevouts are not stored.
             let covenant_proof = self.covenant_engine.create_payment_covenant(
                 payment_request_id,
-                &payment_request.payment_details.outputs,
-                None, // No input prevout for template
+                &merchant_outputs,
+                None,
             )?;
+            let covenant_script = crate::engine::covenant::CovenantEngine::covenant_script(
+                &covenant_proof.template_hash,
+            );
+            let spend_fee = crate::engine::covenant::CovenantEngine::spend_fee(
+                &merchant_outputs,
+                context.min_relay_fee_sat_per_kvb,
+            );
+            let customer_amount = merchant_sum.checked_add(spend_fee).ok_or_else(|| {
+                PaymentError::ProcessingError("customer-facing amount overflow".to_string())
+            })?;
+
+            self.payment_processor.replace_payment_outputs(
+                payment_request_id,
+                vec![PaymentOutput {
+                    script: covenant_script.clone(),
+                    amount: Some(customer_amount),
+                }],
+            )?;
+            self.merchant_outputs
+                .lock()
+                .unwrap()
+                .insert(payment_request_id.to_string(), merchant_outputs.clone());
+            self.covenant_issuance.lock().unwrap().insert(
+                payment_request_id.to_string(),
+                CovenantIssuance {
+                    merchant_outputs,
+                    covenant_script,
+                    template_hash: covenant_proof.template_hash,
+                    spend_fee,
+                    customer_amount,
+                },
+            );
 
             // Update state to ProofCreated
             {
@@ -334,6 +539,7 @@ impl PaymentStateMachine {
     ) -> Result<usize, PaymentError> {
         #[cfg(not(feature = "ctv"))]
         {
+            let _ = (payment_request_id, peers);
             Err(PaymentError::FeatureNotEnabled(
                 "CTV covenant requires --features ctv".to_string(),
             ))
@@ -372,7 +578,21 @@ impl PaymentStateMachine {
             if let Some(api) = api {
                 use blvm_node::network::protocol::{ProtocolMessage, ProtocolParser};
 
-                let proof_bytes = bincode::serialize(&covenant_proof).unwrap_or_default();
+                let (funding_txid, funding_vout) = match &state {
+                    PaymentState::CovenantFunded {
+                        funding_txid,
+                        funding_vout,
+                        ..
+                    } => (*funding_txid, *funding_vout),
+                    _ => ([0u8; 32], 0),
+                };
+                let proof_bytes =
+                    bincode::serialize(&crate::engine::covenant::FundedCovenantProof {
+                        funding_txid,
+                        funding_vout,
+                        proof: covenant_proof.clone(),
+                    })
+                    .unwrap_or_default();
                 let payment_proof_msg = blvm_node::network::protocol::PaymentProofMessage {
                     request_id: 0,
                     payment_request_id: payment_request_id.to_string(),
@@ -712,28 +932,17 @@ impl PaymentStateMachine {
 
         info!("Module payment request created: {}", payment_id);
 
-        // Create CTV covenant proof if requested
+        // Create CTV covenant proof if requested. A failed covenant fails the call.
         let covenant_proof = if create_covenant {
             #[cfg(feature = "ctv")]
             {
-                match self.create_covenant_proof(&payment_id).await {
-                    Ok(proof) => {
-                        info!(
-                            "CTV covenant proof created for module payment: {}",
-                            payment_id
-                        );
-                        Some(proof)
-                    }
-                    Err(e) => {
-                        warn!("Failed to create CTV covenant proof: {}", e);
-                        None
-                    }
-                }
+                Some(self.create_covenant_proof(&payment_id).await?)
             }
             #[cfg(not(feature = "ctv"))]
             {
-                warn!("CTV feature not enabled, cannot create covenant proof");
-                None
+                return Err(PaymentError::FeatureNotEnabled(
+                    "CTV covenant requires --features ctv".to_string(),
+                ));
             }
         } else {
             None

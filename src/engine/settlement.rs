@@ -216,6 +216,8 @@ impl SettlementMonitor {
             if let Some(ref cache) = self.tx_cache {
                 cache.store(expected_hash, tx);
             }
+            #[cfg(not(feature = "ctv"))]
+            let _ = tx;
             return Ok(expected_hash);
         }
 

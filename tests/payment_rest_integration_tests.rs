@@ -8,6 +8,7 @@
 #![cfg(all(feature = "ctv", feature = "bip70-http"))]
 
 mod common;
+mod support;
 
 use blvm_node::config::PaymentConfig;
 use blvm_node::utils::new_request_id;
@@ -22,6 +23,7 @@ use http_body_util::Full;
 use hyper::{Method, Response, StatusCode};
 use serde_json::json;
 use std::sync::Arc;
+use support::stub_node_api::MockNodeAPI;
 use tempfile::TempDir;
 
 /// Helper to create test payment state machine
@@ -30,7 +32,9 @@ fn create_test_state_machine() -> Arc<PaymentStateMachine> {
     let config = PaymentConfig::default();
     let processor =
         Arc::new(PaymentProcessor::new(config).expect("Failed to create payment processor"));
-    Arc::new(PaymentStateMachine::new(processor))
+    let state_machine = Arc::new(PaymentStateMachine::new(processor));
+    state_machine.set_node_api(Arc::new(MockNodeAPI::active()));
+    state_machine
 }
 
 /// Helper to create test payment state machine with storage
@@ -49,6 +53,7 @@ fn create_test_state_machine_with_storage() -> (Arc<PaymentStateMachine>, TempDi
                 blvm_payment::engine::congestion::BatchConfig::default(),
             ),
     );
+    state_machine.set_node_api(Arc::new(MockNodeAPI::active()));
     (state_machine, temp_dir)
 }
 

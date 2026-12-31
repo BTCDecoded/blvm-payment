@@ -7,12 +7,14 @@
 //! - Congestion RPC commands (createbatch, addtobatch, getcongestionmetrics, broadcastbatch)
 
 mod common;
+mod support;
 use blvm_node::config::PaymentConfig;
 use blvm_payment::engine::processor::PaymentProcessor;
 use blvm_payment::engine::rpc::PaymentRpc;
 use blvm_payment::engine::state_machine::PaymentStateMachine;
 use serde_json::json;
 use std::sync::Arc;
+use support::stub_node_api::MockNodeAPI;
 use tempfile::TempDir;
 
 /// Helper to create test payment RPC handler
@@ -24,6 +26,7 @@ fn create_test_payment_rpc() -> PaymentRpc {
         None,
         blvm_payment::engine::congestion::BatchConfig::default(),
     ));
+    state_machine.set_node_api(Arc::new(MockNodeAPI::active()));
     PaymentRpc::with_state_machine(state_machine)
 }
 
@@ -43,6 +46,7 @@ fn create_test_payment_rpc_with_storage() -> (PaymentRpc, TempDir) {
                 blvm_payment::engine::congestion::BatchConfig::default(),
             ),
     );
+    state_machine.set_node_api(Arc::new(MockNodeAPI::active()));
     (PaymentRpc::with_state_machine(state_machine), temp_dir)
 }
 

@@ -162,7 +162,14 @@ async fn create_payment_request(
         .await
     {
         Ok((payment_id, covenant_proof)) => {
+            #[cfg(not(feature = "ctv"))]
+            let _ = covenant_proof;
+            #[cfg(feature = "ctv")]
             let mut response_data = json!({
+                "payment_id": payment_id,
+            });
+            #[cfg(not(feature = "ctv"))]
+            let response_data = json!({
                 "payment_id": payment_id,
             });
 
@@ -285,6 +292,8 @@ async fn list_payments(
                 PaymentState::ProofCreated { .. } => "proof_created",
                 #[cfg(feature = "ctv")]
                 PaymentState::ProofBroadcast { .. } => "proof_broadcast",
+                #[cfg(feature = "ctv")]
+                PaymentState::CovenantFunded { .. } => "covenant_funded",
                 #[cfg(not(feature = "ctv"))]
                 PaymentState::ProofCreated { .. } | PaymentState::ProofBroadcast { .. } => {
                     "proof_pending"
@@ -343,6 +352,22 @@ fn payment_state_to_json(state: &PaymentState) -> Value {
                 "covenant_proof": serde_json::to_value(covenant_proof)
                     .unwrap_or(serde_json::Value::Null),
                 "broadcast_peers": broadcast_peers.len(),
+            })
+        }
+        #[cfg(feature = "ctv")]
+        PaymentState::CovenantFunded {
+            request_id,
+            covenant_proof,
+            funding_txid,
+            funding_vout,
+        } => {
+            json!({
+                "state": "covenant_funded",
+                "request_id": request_id,
+                "covenant_proof": serde_json::to_value(covenant_proof)
+                    .unwrap_or(serde_json::Value::Null),
+                "funding_txid": blvm_node::storage::hashing::hash_to_rpc_hex(funding_txid),
+                "funding_vout": funding_vout,
             })
         }
         PaymentState::InMempool {
