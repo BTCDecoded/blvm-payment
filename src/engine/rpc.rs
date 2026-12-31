@@ -12,6 +12,7 @@ use crate::engine::covenant::CovenantEngine;
 use crate::engine::processor::PaymentError;
 use crate::engine::state_machine::{PaymentState, PaymentStateMachine};
 use blvm_node::rpc::params::{param_bool_default, param_str};
+#[cfg(feature = "ctv")]
 use blvm_node::utils::current_timestamp;
 use blvm_node::{Hash, Transaction};
 use blvm_protocol::payment::PaymentOutput;
@@ -146,9 +147,16 @@ impl PaymentRpc {
         let (payment_id, covenant_proof) = state_machine
             .create_payment_request(outputs, merchant_data, create_covenant)
             .await?;
+        #[cfg(not(feature = "ctv"))]
+        let _ = covenant_proof;
 
         // Build response
+        #[cfg(feature = "ctv")]
         let mut response = json!({
+            "payment_id": payment_id,
+        });
+        #[cfg(not(feature = "ctv"))]
+        let response = json!({
             "payment_id": payment_id,
         });
 
@@ -1514,6 +1522,86 @@ impl PaymentRpc {
                 .map_err(|e| PaymentError::ProcessingError(format!("Serialization error: {e}")))?,
             "ready_to_broadcast": true,
         }))
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    fn ctv_required() -> PaymentError {
+        PaymentError::FeatureNotEnabled("CTV covenant requires --features ctv".to_string())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn create_covenant_proof(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn broadcast_covenant_spend(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn create_vault(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn unvault(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn withdraw_from_vault(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn get_vault_state(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn create_pool(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn join_pool(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn distribute_pool(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn get_pool_state(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn create_batch(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn add_to_batch(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn get_congestion(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn get_congestion_metrics(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
+    }
+
+    #[cfg(not(feature = "ctv"))]
+    pub async fn broadcast_batch(&self, _params: &Value) -> Result<Value, PaymentError> {
+        Err(Self::ctv_required())
     }
 }
 

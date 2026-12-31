@@ -22,6 +22,7 @@ use engine::chain::{ChainView, NodeChain};
 use engine::p2p::handle_payment_proof;
 use engine::p2p::{handle_get_payment_request, handle_payment};
 use engine::processor::{PaymentError, PaymentProcessor};
+#[cfg(feature = "ctv")]
 use engine::reorg_handler::PaymentReorgHandler;
 use engine::rpc::{PaymentRpc, PaymentTxLookup};
 use engine::settlement::SettlementMonitor;
@@ -47,6 +48,8 @@ pub struct PaymentModule {
     rpc: PaymentRpc,
     processor: Arc<PaymentProcessor>,
     state_machine: Arc<PaymentStateMachine>,
+    // Covenant spend starts this monitor. Without `ctv` that path is off.
+    #[cfg_attr(not(feature = "ctv"), allow(dead_code))]
     settlement: Arc<SettlementMonitor>,
     chain: Arc<std::sync::Mutex<Option<Arc<dyn ChainView>>>>,
 }
@@ -298,7 +301,6 @@ impl PaymentModule {
         })
     }
 
-    #[cfg(feature = "ctv")]
     #[rpc_method(name = "broadcastcovenantspend")]
     fn broadcastcovenantspend(
         &self,
@@ -307,13 +309,16 @@ impl PaymentModule {
     ) -> Result<Value, ModuleError> {
         let rpc = self.rpc.clone();
         let params = params.clone();
+        #[cfg(feature = "ctv")]
         let settlement = Arc::clone(&self.settlement);
+        #[cfg(feature = "ctv")]
         let state_machine = Arc::clone(&self.state_machine);
         run_async(async move {
             let response = rpc
                 .broadcast_covenant_spend(&params)
                 .await
                 .map_err(|error| error.to_string())?;
+            #[cfg(feature = "ctv")]
             if let (Some(payment_id), Some(tx_hash_hex)) = (
                 response.get("payment_id").and_then(|v| v.as_str()),
                 response.get("tx_hash").and_then(|v| v.as_str()),
@@ -329,7 +334,6 @@ impl PaymentModule {
         })
     }
 
-    #[cfg(feature = "ctv")]
     #[rpc_method(name = "createcovenantproof")]
     fn createcovenantproof(
         &self,
@@ -341,7 +345,6 @@ impl PaymentModule {
         })
     }
 
-    #[cfg(feature = "ctv")]
     #[rpc_method(name = "unvault")]
     fn unvault(&self, params: &Value, _db: &Arc<dyn Database>) -> Result<Value, ModuleError> {
         payment_rpc(self.rpc.clone(), params.clone(), |rpc, params| async move {
@@ -349,7 +352,6 @@ impl PaymentModule {
         })
     }
 
-    #[cfg(feature = "ctv")]
     #[rpc_method(name = "withdrawfromvault")]
     fn withdrawfromvault(
         &self,
@@ -361,7 +363,6 @@ impl PaymentModule {
         })
     }
 
-    #[cfg(feature = "ctv")]
     #[rpc_method(name = "joinpool")]
     fn joinpool(&self, params: &Value, _db: &Arc<dyn Database>) -> Result<Value, ModuleError> {
         payment_rpc(self.rpc.clone(), params.clone(), |rpc, params| async move {
@@ -369,7 +370,6 @@ impl PaymentModule {
         })
     }
 
-    #[cfg(feature = "ctv")]
     #[rpc_method(name = "distributepool")]
     fn distributepool(
         &self,
@@ -381,7 +381,6 @@ impl PaymentModule {
         })
     }
 
-    #[cfg(feature = "ctv")]
     #[rpc_method(name = "createbatch")]
     fn createbatch(&self, params: &Value, _db: &Arc<dyn Database>) -> Result<Value, ModuleError> {
         payment_rpc(self.rpc.clone(), params.clone(), |rpc, params| async move {
@@ -389,7 +388,6 @@ impl PaymentModule {
         })
     }
 
-    #[cfg(feature = "ctv")]
     #[rpc_method(name = "addtobatch")]
     fn addtobatch(&self, params: &Value, _db: &Arc<dyn Database>) -> Result<Value, ModuleError> {
         payment_rpc(self.rpc.clone(), params.clone(), |rpc, params| async move {
@@ -397,7 +395,6 @@ impl PaymentModule {
         })
     }
 
-    #[cfg(feature = "ctv")]
     #[rpc_method(name = "getcongestion")]
     fn getcongestion(&self, params: &Value, _db: &Arc<dyn Database>) -> Result<Value, ModuleError> {
         payment_rpc(self.rpc.clone(), params.clone(), |rpc, params| async move {
@@ -405,7 +402,6 @@ impl PaymentModule {
         })
     }
 
-    #[cfg(feature = "ctv")]
     #[rpc_method(name = "getcongestionmetrics")]
     fn getcongestionmetrics(
         &self,
@@ -417,7 +413,6 @@ impl PaymentModule {
         })
     }
 
-    #[cfg(feature = "ctv")]
     #[rpc_method(name = "broadcastbatch")]
     fn broadcastbatch(
         &self,
@@ -437,21 +432,28 @@ impl PaymentModule {
     ) -> Result<(), ModuleError> {
         match &event.payload {
             EventPayload::BlockDisconnected { hash, height } => {
-                let chain = self
-                    .chain
-                    .lock()
-                    .expect("payment chain")
-                    .as_ref()
-                    .map(Arc::clone);
-                PaymentReorgHandler::on_block_disconnected(
-                    &self.state_machine,
-                    chain.as_deref(),
-                    None,
-                    Some(self.settlement.as_ref()),
-                    hash,
-                    *height,
-                )
-                .await;
+                #[cfg(feature = "ctv")]
+                {
+                    let chain = self
+                        .chain
+                        .lock()
+                        .expect("payment chain")
+                        .as_ref()
+                        .map(Arc::clone);
+                    PaymentReorgHandler::on_block_disconnected(
+                        &self.state_machine,
+                        chain.as_deref(),
+                        None,
+                        Some(self.settlement.as_ref()),
+                        hash,
+                        *height,
+                    )
+                    .await;
+                }
+                #[cfg(not(feature = "ctv"))]
+                {
+                    let _ = (hash, height);
+                }
                 Ok(())
             }
             // Summary only. Rollback follows each BlockDisconnected.
@@ -461,6 +463,8 @@ impl PaymentModule {
                 payload,
                 peer_addr,
             } => {
+                #[cfg(not(feature = "ctv"))]
+                let _ = command;
                 #[cfg(feature = "ctv")]
                 if command == "paymentproof" {
                     handle_payment_proof(payload, &self.rpc)
@@ -527,6 +531,7 @@ mod tests {
     use crate::engine::rpc::PaymentTxLookup;
     use serde_json::json;
 
+    #[cfg(feature = "ctv")]
     fn module_with_active_ctv() -> PaymentModule {
         PaymentModule::new()
             .expect("module")
@@ -620,6 +625,7 @@ mod tests {
         assert_eq!(confirmed["amount_sats"], 1000);
     }
 
+    #[cfg(feature = "ctv")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn createvault_keeps_the_vault_in_the_module() {
         let module = module_with_active_ctv();
@@ -657,6 +663,7 @@ mod tests {
         assert_eq!(batch["batch_id"], "b1");
     }
 
+    #[cfg(feature = "ctv")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn createpool_keeps_the_pool_in_the_module() {
         let module = module_with_active_ctv();

@@ -20,7 +20,7 @@ name = "blvm_payment"
 path = "src/lib.rs"
 
 [dependencies]
-blvm-node = { version = "0.4", features = ["heed3", "bip70-http", "ctv"] }
+blvm-node = { version = "0.4", features = ["heed3", "bip70-http"] }
 blvm-protocol = { version = "0.1" }
 blvm-secp256k1 = { version = "0.1" }
 blvm-sdk = { version = "0.1", default-features = false, features = ["node"] }
@@ -46,7 +46,8 @@ hyper-util = { version = "=0.1.18", features = ["server", "http1", "tokio"] }
 default = ["bip70-http", "ctv"]
 rest-api = []
 bip70-http = ["rest-api"]
-ctv = []
+# CTV issuance and verify. Off this flag, payment requests and on-chain verify still run.
+ctv = ["blvm-node/ctv", "blvm-protocol/ctv"]
 
 [dev-dependencies]
 tempfile = "=3.8.1"

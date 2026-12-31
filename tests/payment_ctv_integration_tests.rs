@@ -7,6 +7,8 @@
 //! - Settlement monitoring
 //! - Instant proof (not instant settlement) functionality
 
+#![cfg(feature = "ctv")]
+
 use blvm_node::config::PaymentConfig;
 use blvm_payment::engine::processor::PaymentProcessor;
 use blvm_payment::engine::settlement::SettlementMonitor;

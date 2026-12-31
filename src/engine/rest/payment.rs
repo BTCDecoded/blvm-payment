@@ -162,7 +162,14 @@ async fn create_payment_request(
         .await
     {
         Ok((payment_id, covenant_proof)) => {
+            #[cfg(not(feature = "ctv"))]
+            let _ = covenant_proof;
+            #[cfg(feature = "ctv")]
             let mut response_data = json!({
+                "payment_id": payment_id,
+            });
+            #[cfg(not(feature = "ctv"))]
+            let response_data = json!({
                 "payment_id": payment_id,
             });
 

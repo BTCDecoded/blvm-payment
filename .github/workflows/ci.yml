@@ -99,6 +99,14 @@ jobs:
       - name: test
         run: cargo test --all-targets
 
+      # Default includes `ctv`. Payment requests and on-chain verify must also
+      # build and pass with CTV off.
+      - name: clippy (no ctv)
+        run: cargo clippy --all-targets --no-default-features --features bip70-http -- -D warnings
+
+      - name: test (no ctv)
+        run: cargo test --all-targets --no-default-features --features bip70-http
+
       - name: Save Cargo cache (Linux self-hosted)
         if: always()
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main

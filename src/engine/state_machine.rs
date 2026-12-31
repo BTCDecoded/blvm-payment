@@ -13,7 +13,9 @@ use blvm_protocol::payment::PaymentOutput;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use tracing::{debug, info, warn};
+#[cfg(feature = "ctv")]
+use tracing::debug;
+use tracing::{info, warn};
 
 /// Payment state in the state machine
 #[derive(Debug, Clone, PartialEq)]
@@ -436,6 +438,7 @@ impl PaymentStateMachine {
     ) -> Result<CovenantProof, PaymentError> {
         #[cfg(not(feature = "ctv"))]
         {
+            let _ = payment_request_id;
             Err(PaymentError::FeatureNotEnabled(
                 "CTV covenant requires --features ctv".to_string(),
             ))
@@ -536,6 +539,7 @@ impl PaymentStateMachine {
     ) -> Result<usize, PaymentError> {
         #[cfg(not(feature = "ctv"))]
         {
+            let _ = (payment_request_id, peers);
             Err(PaymentError::FeatureNotEnabled(
                 "CTV covenant requires --features ctv".to_string(),
             ))

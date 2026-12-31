@@ -9,14 +9,17 @@ use blvm_node::module::ipc::protocol::{EventPayload, FileMetadata, ModuleMessage
 use blvm_node::module::metrics::manager::Metric;
 use blvm_node::module::process::monitor::ModuleHealth;
 use blvm_node::module::timers::manager::{TaskCallback, TaskId, TimerCallback, TimerId};
+#[cfg(feature = "ctv")]
+use blvm_node::module::traits::CtvPaymentContext;
 use blvm_node::module::traits::{
-    BlockServeDenylistSnapshot, ChainInfo, CtvPaymentContext, EventType, LightningInfo,
-    MempoolSize, ModuleError, ModuleInfo, NetworkStats, NodeAPI, PaymentState, PeerInfo,
-    SubmitBlockResult, SyncStatus, TxServeDenylistSnapshot,
+    BlockServeDenylistSnapshot, ChainInfo, EventType, LightningInfo, MempoolSize, ModuleError,
+    ModuleInfo, NetworkStats, NodeAPI, PaymentState, PeerInfo, SubmitBlockResult, SyncStatus,
+    TxServeDenylistSnapshot,
 };
 use blvm_node::{Block, BlockHeader, Hash, OutPoint, Transaction, UTXO};
 
 pub struct MockNodeAPI {
+    #[cfg_attr(not(feature = "ctv"), allow(dead_code))]
     pub ctv_active: bool,
     pub utxo: Mutex<Option<(OutPoint, UTXO)>>,
     pub tip_height: u64,
@@ -185,6 +188,7 @@ impl NodeAPI for MockNodeAPI {
         })
     }
 
+    #[cfg(feature = "ctv")]
     async fn get_ctv_payment_context(&self) -> Result<CtvPaymentContext, ModuleError> {
         Ok(CtvPaymentContext {
             network: "regtest".to_string(),
