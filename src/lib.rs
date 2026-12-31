@@ -3,7 +3,10 @@
 //! The default `blvm` binary does not register these methods. This process holds the
 //! only payment state machine. Chain and mempool reads go through the node API.
 
+pub mod api;
 pub mod engine;
+#[cfg(test)]
+mod test_node_api;
 
 use std::sync::Arc;
 
@@ -15,6 +18,8 @@ use blvm_node::{Hash, Transaction};
 use blvm_sdk::module::prelude::*;
 use blvm_sdk_macros::module;
 use engine::chain::{ChainView, NodeChain};
+#[cfg(feature = "ctv")]
+use engine::p2p::handle_payment_proof;
 use engine::p2p::{handle_get_payment_request, handle_payment};
 use engine::processor::{PaymentError, PaymentProcessor};
 use engine::reorg_handler::PaymentReorgHandler;
@@ -112,6 +117,11 @@ impl PaymentModule {
             rpc: self.rpc.with_tx_lookup(lookup),
             ..self
         }
+    }
+
+    /// RPC handler used by the process ModuleAPI.
+    pub fn rpc(&self) -> PaymentRpc {
+        self.rpc.clone()
     }
 }
 
@@ -289,6 +299,37 @@ impl PaymentModule {
     }
 
     #[cfg(feature = "ctv")]
+    #[rpc_method(name = "broadcastcovenantspend")]
+    fn broadcastcovenantspend(
+        &self,
+        params: &Value,
+        _db: &Arc<dyn Database>,
+    ) -> Result<Value, ModuleError> {
+        let rpc = self.rpc.clone();
+        let params = params.clone();
+        let settlement = Arc::clone(&self.settlement);
+        let state_machine = Arc::clone(&self.state_machine);
+        run_async(async move {
+            let response = rpc
+                .broadcast_covenant_spend(&params)
+                .await
+                .map_err(|error| error.to_string())?;
+            if let (Some(payment_id), Some(tx_hash_hex)) = (
+                response.get("payment_id").and_then(|v| v.as_str()),
+                response.get("tx_hash").and_then(|v| v.as_str()),
+            ) && let (Some(issuance), Ok(tx_hash)) = (
+                state_machine.covenant_issuance(payment_id),
+                blvm_node::storage::hashing::hash_from_rpc_hex(tx_hash_hex),
+            ) {
+                let _ = settlement
+                    .start_monitoring(payment_id, issuance.merchant_outputs, Some(tx_hash))
+                    .await;
+            }
+            Ok::<_, String>(response)
+        })
+    }
+
+    #[cfg(feature = "ctv")]
     #[rpc_method(name = "createcovenantproof")]
     fn createcovenantproof(
         &self,
@@ -413,10 +454,20 @@ impl PaymentModule {
                 .await;
                 Ok(())
             }
+            // Summary only. Rollback follows each BlockDisconnected.
             EventPayload::ChainReorg { .. } => Ok(()),
             EventPayload::PeerPayment {
-                payload, peer_addr, ..
+                command,
+                payload,
+                peer_addr,
             } => {
+                #[cfg(feature = "ctv")]
+                if command == "paymentproof" {
+                    handle_payment_proof(payload, &self.rpc)
+                        .await
+                        .map_err(|error| ModuleError::OperationError(error.to_string()))?;
+                    return Ok(());
+                }
                 let api = ctx.node_api().ok_or_else(|| {
                     ModuleError::OperationError("node API is not available".to_string())
                 })?;
@@ -459,6 +510,7 @@ impl PaymentModule {
         Ok(
             "blvm-payment serves createpaymentrequest, createcovenantproof, getpaymentstate, \
              listpayments, verifyonchainpayment, verifyonchainpaymentbytx, verifycovenantproof, \
+             broadcastcovenantspend, \
              createvault, unvault, withdrawfromvault, getvaultstate, createpool, joinpool, \
              distributepool, getpoolstate, createbatch, addtobatch, getcongestion, \
              getcongestionmetrics, and broadcastbatch.\n\
@@ -474,6 +526,12 @@ mod tests {
     use crate::engine::processor::PaymentError;
     use crate::engine::rpc::PaymentTxLookup;
     use serde_json::json;
+
+    fn module_with_active_ctv() -> PaymentModule {
+        PaymentModule::new()
+            .expect("module")
+            .with_node(Arc::new(crate::test_node_api::MockNodeAPI::active()))
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn createpaymentrequest_returns_the_state_machine_id() {
@@ -499,6 +557,23 @@ mod tests {
             .expect("state");
         assert_eq!(state["state"], "request_created");
         assert_eq!(state["request_id"], created["payment_id"]);
+
+        let api = crate::api::PaymentModuleApi::new(module.rpc());
+        let api_bytes = blvm_node::module::inter_module::api::ModuleAPI::handle_request(
+            &api,
+            "getpaymentstate",
+            &serde_json::to_vec(&json!([payment_id.clone()])).expect("params"),
+            "test-caller",
+        )
+        .await
+        .expect("module api getpaymentstate");
+        let api_state: serde_json::Value =
+            serde_json::from_slice(&api_bytes).expect("module api json");
+        assert_eq!(api_state["state"], "request_created");
+        assert_eq!(api_state["request_id"], created["payment_id"]);
+        let methods = blvm_node::module::inter_module::api::ModuleAPI::list_methods(&api);
+        assert!(methods.iter().any(|method| method == "getpaymentstate"));
+        assert!(methods.iter().any(|method| method == "verifycovenantproof"));
 
         let listed = module
             .dispatch_rpc("listpayments", &json!([]), &db)
@@ -547,7 +622,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn createvault_keeps_the_vault_in_the_module() {
-        let module = PaymentModule::new().expect("module");
+        let module = module_with_active_ctv();
         let dir = tempfile::tempdir().expect("tempdir");
         let db = blvm_sdk::module::ModuleDb::open(dir.path())
             .expect("db")
@@ -584,7 +659,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn createpool_keeps_the_pool_in_the_module() {
-        let module = PaymentModule::new().expect("module");
+        let module = module_with_active_ctv();
         let dir = tempfile::tempdir().expect("tempdir");
         let db = blvm_sdk::module::ModuleDb::open(dir.path())
             .expect("db")

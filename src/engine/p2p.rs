@@ -4,12 +4,20 @@
 //! Uses unified PaymentProcessor for transport-agnostic payment processing.
 
 use crate::engine::processor::PaymentProcessor;
+#[cfg(feature = "ctv")]
+use crate::engine::rpc::PaymentRpc;
 use anyhow::Result;
+#[cfg(feature = "ctv")]
+use blvm_node::network::protocol::PaymentProofMessage;
 use blvm_node::network::protocol::{
     GetPaymentRequestMessage, PaymentACKMessage, PaymentMessage, PaymentRequestMessage,
 };
 use blvm_protocol::payment::Bip70Error;
+#[cfg(feature = "ctv")]
+use blvm_protocol::payment::CovenantProof;
 use hex;
+#[cfg(feature = "ctv")]
+use serde_json::json;
 use std::sync::Arc;
 
 /// Handle GetPaymentRequest message
@@ -112,6 +120,49 @@ pub fn validate_payment_request_message(msg: &PaymentRequestMessage) -> Result<(
         &msg.payment_request,
         Some(&msg.merchant_pubkey),
     )
+}
+
+/// Parse a received payment proof and run the funded-output verifier.
+#[cfg(feature = "ctv")]
+pub async fn handle_payment_proof(payload: &[u8], rpc: &PaymentRpc) -> Result<serde_json::Value> {
+    let message = parse_payment_proof_message(payload)?;
+    let proof: CovenantProof = bincode::deserialize(&message.covenant_proof)
+        .map_err(|error| anyhow::anyhow!("payment proof is not a covenant proof: {error}"))?;
+    if proof.payment_request_id != message.payment_request_id {
+        return Err(anyhow::anyhow!(
+            "payment proof request id does not match the message"
+        ));
+    }
+    let txid_hex = blvm_node::storage::hashing::hash_to_rpc_hex(&message.funding_txid);
+    rpc.verify_covenant_proof(&json!([
+        message.payment_request_id,
+        txid_hex,
+        message.funding_vout
+    ]))
+    .await
+    .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+#[cfg(feature = "ctv")]
+fn parse_payment_proof_message(payload: &[u8]) -> Result<PaymentProofMessage> {
+    if let Ok(blvm_node::network::protocol::ProtocolMessage::PaymentProof(message)) =
+        blvm_node::network::protocol::ProtocolParser::parse_message(payload)
+    {
+        return Ok(message);
+    }
+    let body = if payload.len() >= 24 {
+        let payload_len =
+            u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]) as usize;
+        if payload.len() >= 24 + payload_len {
+            &payload[24..24 + payload_len]
+        } else {
+            payload
+        }
+    } else {
+        payload
+    };
+    bincode::deserialize(body)
+        .map_err(|error| anyhow::anyhow!("paymentproof decode failed: {error}"))
 }
 
 /// Validate PaymentACK message from merchant

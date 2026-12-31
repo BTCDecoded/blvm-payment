@@ -163,6 +163,102 @@ impl CovenantEngine {
         }
     }
 
+    /// Merchant outputs must each carry a positive amount, and the sum must be positive.
+    pub fn require_merchant_outputs(
+        payment_outputs: &[PaymentOutput],
+    ) -> Result<u64, PaymentError> {
+        if payment_outputs.is_empty() {
+            return Err(PaymentError::ProcessingError(
+                "covenant payment needs at least one merchant output".to_string(),
+            ));
+        }
+        let mut sum = 0u64;
+        for output in payment_outputs {
+            let Some(amount) = output.amount else {
+                return Err(PaymentError::ProcessingError(
+                    "covenant payment output amount is missing".to_string(),
+                ));
+            };
+            if amount == 0 {
+                return Err(PaymentError::ProcessingError(
+                    "covenant payment output amount is zero".to_string(),
+                ));
+            }
+            sum = sum.checked_add(amount).ok_or_else(|| {
+                PaymentError::ProcessingError("covenant payment amount overflow".to_string())
+            })?;
+        }
+        if sum == 0 {
+            return Err(PaymentError::ProcessingError(
+                "covenant payment sum is zero".to_string(),
+            ));
+        }
+        Ok(sum)
+    }
+
+    /// Non-witness charged size of the committed spend, matching mempool
+    /// `estimate_transaction_weight` for an empty-`scriptSig` bare CTV spend.
+    pub fn committed_spend_vsize(payment_outputs: &[PaymentOutput]) -> u64 {
+        let mut base_size: usize = 10;
+        base_size += 41;
+        for output in payment_outputs {
+            base_size += 9 + output.script.len();
+        }
+        base_size as u64
+    }
+
+    /// Relay fee for the committed spend: charged vsize times the node floor, rounded up.
+    pub fn spend_fee(payment_outputs: &[PaymentOutput], min_relay_fee_sat_per_kvb: u64) -> u64 {
+        let vsize = Self::committed_spend_vsize(payment_outputs);
+        (min_relay_fee_sat_per_kvb as u128)
+            .saturating_mul(vsize as u128)
+            .div_ceil(1000) as u64
+    }
+
+    /// Exact bare CTV script for a template hash.
+    #[cfg(feature = "ctv")]
+    pub fn covenant_script(template_hash: &Hash) -> Vec<u8> {
+        blvm_protocol::bip119::bare_ctv_script(template_hash)
+    }
+
+    /// Committed spend of a funded bare CTV output.
+    ///
+    /// One input, empty scriptSig, sequence `0xffffffff`, locktime `0`, version `2`.
+    /// Outputs are the merchant request. The leftover after those outputs is the fee.
+    #[cfg(feature = "ctv")]
+    pub fn build_committed_spend(
+        funding_txid: Hash,
+        funding_vout: u32,
+        merchant_outputs: &[PaymentOutput],
+    ) -> Result<Transaction, PaymentError> {
+        use blvm_protocol::types::{
+            ByteString, Integer, Natural, OutPoint, TransactionInput, TransactionOutput,
+        };
+
+        Self::require_merchant_outputs(merchant_outputs)?;
+        let outputs: Vec<TransactionOutput> = merchant_outputs
+            .iter()
+            .map(|output| TransactionOutput {
+                value: Integer::from(output.amount.unwrap_or(0).min(i64::MAX as u64) as i64),
+                script_pubkey: ByteString::from(output.script.clone()),
+            })
+            .collect();
+        Ok(Transaction {
+            version: Natural::from(2u64),
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: funding_txid,
+                    index: funding_vout,
+                },
+                script_sig: ByteString::from(Vec::new()),
+                sequence: Natural::from(0xffff_ffffu64),
+            }]
+            .into(),
+            outputs: outputs.into(),
+            lock_time: Natural::from(0u64),
+        })
+    }
+
     /// Create transaction template from payment outputs
     fn create_transaction_template(
         &self,
@@ -177,7 +273,7 @@ impl CovenantEngine {
                 sequence: 0xffffffff, // Default sequence
             }]
         } else {
-            // Dummy input for template (will be replaced with actual input when creating transaction)
+            // One committed input. The BIP 119 hash does not include the prevout.
             vec![TemplateInput {
                 prevout_hash: [0u8; 32],
                 prevout_index: 0,

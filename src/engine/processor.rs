@@ -288,6 +288,22 @@ impl PaymentProcessor {
         Ok(payment_request)
     }
 
+    /// Replace the stored customer-facing outputs and persist the request.
+    pub fn replace_payment_outputs(
+        &self,
+        payment_id: &str,
+        outputs: Vec<PaymentOutput>,
+    ) -> Result<PaymentRequest, PaymentError> {
+        let mut store = self.payment_store.lock().unwrap();
+        let request = store
+            .get_mut(payment_id)
+            .ok_or_else(|| PaymentError::RequestNotFound(payment_id.to_string()))?;
+        request.payment_details.outputs = outputs;
+        let updated = request.clone();
+        persist_payment_request(&self.config.payment_store_path, payment_id, &updated);
+        Ok(updated)
+    }
+
     /// Get payment request by ID
     pub async fn get_payment_request(
         &self,

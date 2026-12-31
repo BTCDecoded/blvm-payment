@@ -29,6 +29,7 @@ impl PaymentReorgHandler {
         block_hash: &blvm_node::Hash,
         _height: u64,
     ) {
+        Self::revert_missing_funding(state_machine).await;
         let states = state_machine.list_payment_states();
         let affected: Vec<_> = states
             .into_iter()
@@ -168,6 +169,51 @@ impl PaymentReorgHandler {
                 "PaymentReorgHandler: processed {} affected payment(s) for block {:?}",
                 affected_count, block_hash
             );
+        }
+    }
+
+    async fn revert_missing_funding(state_machine: &PaymentStateMachine) {
+        let Some(api) = state_machine.node_api() else {
+            return;
+        };
+        let funded: Vec<_> = state_machine
+            .list_payment_states()
+            .into_iter()
+            .filter_map(|(_id, state)| {
+                if let PaymentState::CovenantFunded {
+                    request_id,
+                    funding_txid,
+                    funding_vout,
+                    ..
+                } = state
+                {
+                    Some((request_id, funding_txid, funding_vout))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (payment_id, funding_txid, funding_vout) in funded {
+            let outpoint = blvm_node::OutPoint {
+                hash: funding_txid,
+                index: funding_vout,
+            };
+            match api.get_utxo(&outpoint).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    info!(
+                        "Reorg: payment {} funding outpoint left the UTXO table, returning to proof_created",
+                        payment_id
+                    );
+                    let _ = state_machine.clear_covenant_funded(&payment_id);
+                }
+                Err(error) => {
+                    warn!(
+                        "Reorg: payment {} funding outpoint read failed: {}",
+                        payment_id, error
+                    );
+                }
+            }
         }
     }
 

@@ -160,6 +160,23 @@ impl PaymentRpc {
                         "Failed to serialize covenant proof: {e}"
                     ))
                 })?;
+                if let Some(issuance) = state_machine.covenant_issuance(&payment_id) {
+                    response["outputs"] = serde_json::to_value(&issuance.merchant_outputs)
+                        .map_err(|e| {
+                            PaymentError::ProcessingError(format!(
+                                "Failed to serialize merchant outputs: {e}"
+                            ))
+                        })?;
+                    response["covenant_script"] = json!(hex::encode(&issuance.covenant_script));
+                    response["template_hash"] = json!(hex::encode(issuance.template_hash));
+                    response["spend_fee"] = json!(issuance.spend_fee);
+                    response["amount"] = json!(issuance.customer_amount);
+                    response["version"] = json!(2);
+                    response["locktime"] = json!(0);
+                    response["input_count"] = json!(1);
+                    response["sequence"] = json!(0xffffffffu32);
+                    response["input_index"] = json!(0);
+                }
             }
         }
 
@@ -200,6 +217,7 @@ impl PaymentRpc {
     pub async fn get_payment_state(&self, params: &Value) -> Result<Value, PaymentError> {
         debug!("RPC: getpaymentstate");
 
+        // Memory read. Does not refresh views or call the node.
         let state_machine = self.state_machine_memory()?;
 
         let payment_request_id = param_str(params, 0).map(String::from).ok_or_else(|| {
@@ -244,6 +262,24 @@ impl PaymentRpc {
                             format!("Failed to serialize covenant proof: {e}")
                         ))?,
                     "broadcast_peers": broadcast_peers.len(),
+                })
+            }
+            #[cfg(feature = "ctv")]
+            PaymentState::CovenantFunded {
+                request_id,
+                covenant_proof,
+                funding_txid,
+                funding_vout,
+            } => {
+                json!({
+                    "state": "covenant_funded",
+                    "request_id": request_id,
+                    "covenant_proof": serde_json::to_value(covenant_proof)
+                        .map_err(|e| PaymentError::ProcessingError(
+                            format!("Failed to serialize covenant proof: {e}")
+                        ))?,
+                    "funding_txid": blvm_node::storage::hashing::hash_to_rpc_hex(funding_txid),
+                    "funding_vout": funding_vout,
                 })
             }
             PaymentState::InMempool {
@@ -556,84 +592,98 @@ impl PaymentRpc {
         }
     }
 
-    /// Verify a CTV covenant proof for gate path 2 (external app / mesh adapters).
+    /// Verify a funded bare CTV output for a stored payment request.
     ///
-    /// Params: [covenant_proof_hex, output_index, amount_sats, expected_script_hex]
+    /// Params: [payment_request_id, funding_txid, funding_vout]
     ///
     /// Returns: `{ "verified": bool, "reason": string | null }`
     pub async fn verify_covenant_proof(&self, params: &Value) -> Result<Value, PaymentError> {
         debug!("RPC: verifycovenantproof");
 
-        let proof_hex = param_str(params, 0).map(String::from).ok_or_else(|| {
-            PaymentError::ProcessingError("Missing 'covenant_proof_hex' parameter".to_string())
-        })?;
-        let output_index = params.get(1).and_then(|v| v.as_u64()).ok_or_else(|| {
-            PaymentError::ProcessingError("Missing 'output_index' parameter".to_string())
-        })?;
-        if output_index > u32::MAX as u64 {
-            return Err(PaymentError::ProcessingError(
-                "output_index out of range".to_string(),
-            ));
-        }
-        let output_index = output_index as u32;
-        let expected_script_hex = param_str(params, 3).ok_or_else(|| {
-            PaymentError::ProcessingError("Missing 'expected_script' parameter".to_string())
-        })?;
-        let expected_script = hex::decode(expected_script_hex.trim())
-            .map_err(|e| PaymentError::ProcessingError(format!("Invalid expected_script: {e}")))?;
-        let amount_sats = params.get(2).and_then(|v| v.as_u64()).ok_or_else(|| {
-            PaymentError::ProcessingError("Missing 'amount_sats' parameter".to_string())
-        })?;
-
-        let proof_bytes = hex::decode(proof_hex.trim()).map_err(|e| {
-            PaymentError::ProcessingError(format!("Invalid covenant_proof_hex: {e}"))
-        })?;
-
-        if proof_bytes.is_empty() {
-            return Ok(json!({
+        let reject = |reason: &str| {
+            Ok(json!({
                 "verified": false,
-                "reason": "covenant proof is empty",
-            }));
+                "reason": reason,
+            }))
+        };
+
+        let Some(payment_request_id) = param_str(params, 0).map(String::from) else {
+            return reject("missing local request");
+        };
+        let Some(txid_hex) = param_str(params, 1) else {
+            return reject("missing funding outpoint");
+        };
+        let Some(funding_vout) = params.get(2).and_then(|v| v.as_u64()) else {
+            return reject("missing funding outpoint");
+        };
+        if funding_vout > u32::MAX as u64 {
+            return reject("missing funding outpoint");
         }
+        let funding_vout = funding_vout as u32;
+        let Ok(funding_txid) = blvm_node::storage::hashing::hash_from_rpc_hex(txid_hex.trim())
+        else {
+            return reject("missing funding outpoint");
+        };
 
         #[cfg(not(feature = "ctv"))]
         {
-            let _ = (output_index, amount_sats, proof_bytes, expected_script);
-            Ok(json!({
-                "verified": false,
-                "reason": "CTV feature not enabled on node",
-            }))
+            let _ = (payment_request_id, funding_txid, funding_vout);
+            reject("CTV feature not enabled on node")
         }
 
         #[cfg(feature = "ctv")]
         {
-            use blvm_protocol::payment::CovenantProof;
-
-            let proof: CovenantProof = bincode::deserialize(&proof_bytes)
-                .or_else(|_| {
-                    serde_json::from_slice(&proof_bytes).map_err(|e| {
-                        PaymentError::ProcessingError(format!("covenant proof decode: {e}"))
-                    })
-                })
-                .map_err(|e: PaymentError| e)?;
-
-            let idx = output_index as usize;
-            if idx >= proof.transaction_template.outputs.len() {
-                return Ok(json!({
-                    "verified": false,
-                    "reason": "output_index out of range",
-                }));
+            let state_machine = self.state_machine_memory()?;
+            let Some(issuance) = state_machine.covenant_issuance(&payment_request_id) else {
+                return reject("missing local request");
+            };
+            let Some(proof) = state_machine.stored_covenant(&payment_request_id) else {
+                return reject("missing local request");
+            };
+            let Some(api) = state_machine.node_api() else {
+                return reject("no chain");
+            };
+            let Ok(context) = api.get_ctv_payment_context().await else {
+                return reject("CTV inactive");
+            };
+            if !context.ctv_active {
+                return reject("CTV inactive");
+            }
+            if state_machine.outpoint_accepted(&funding_txid, funding_vout) {
+                if let Ok(PaymentState::CovenantFunded {
+                    request_id,
+                    funding_txid: accepted_txid,
+                    funding_vout: accepted_vout,
+                    ..
+                }) = state_machine.get_payment_state(&payment_request_id).await
+                    && request_id == payment_request_id
+                    && accepted_txid == funding_txid
+                    && accepted_vout == funding_vout
+                {
+                    return Ok(json!({
+                        "verified": true,
+                        "reason": null,
+                    }));
+                }
+                return reject("funding outpoint already accepted");
             }
 
-            let template_output = &proof.transaction_template.outputs[idx];
-            if template_output.value != amount_sats {
-                return Ok(json!({
-                    "verified": false,
-                    "reason": "amount_sats mismatch at output_index",
-                }));
+            let outpoint = blvm_node::OutPoint {
+                hash: funding_txid,
+                index: funding_vout,
+            };
+            let Ok(Some(utxo)) = api.get_utxo(&outpoint).await else {
+                return reject("missing table coin");
+            };
+            let Some(coin_hash) =
+                blvm_protocol::bip119::parse_bare_ctv_script(utxo.script_pubkey.as_ref())
+            else {
+                return reject("wrong script");
+            };
+            if coin_hash != proof.template_hash || coin_hash != issuance.template_hash {
+                return reject("wrong hash");
             }
-
-            let mut expected: Vec<PaymentOutput> = proof
+            let merchant_outputs: Vec<PaymentOutput> = proof
                 .transaction_template
                 .outputs
                 .iter()
@@ -642,17 +692,134 @@ impl PaymentRpc {
                     script: output.script_pubkey.clone(),
                 })
                 .collect();
-            expected[idx].amount = Some(amount_sats);
-            expected[idx].script = expected_script;
-
+            if merchant_outputs != issuance.merchant_outputs {
+                return reject("output mismatch");
+            }
             let engine = CovenantEngine::new();
-            let verified = engine.verify_covenant_proof(&proof, &expected)?;
+            if !engine.verify_covenant_proof(&proof, &issuance.merchant_outputs)? {
+                return reject("output mismatch");
+            }
+            let Ok(tip) = api.get_block_height().await else {
+                return reject("no chain");
+            };
+            if tip < utxo.height {
+                return reject("fewer than one confirmation");
+            }
+            let confirmations = tip - utxo.height + 1;
+            if confirmations < 1 {
+                return reject("fewer than one confirmation");
+            }
+            if utxo.is_coinbase && confirmations < blvm_protocol::constants::COINBASE_MATURITY {
+                return reject("coinbase below maturity");
+            }
+            if utxo.value < 0 || (utxo.value as u64) < issuance.customer_amount {
+                return reject("short value");
+            }
+            let merchant_sum = issuance
+                .merchant_outputs
+                .iter()
+                .map(|output| output.amount.unwrap_or(0))
+                .sum::<u64>();
+            if (utxo.value as u64) < merchant_sum.saturating_add(issuance.spend_fee) {
+                return reject("fee short");
+            }
 
+            if state_machine
+                .record_covenant_funded(&payment_request_id, proof, funding_txid, funding_vout)
+                .is_err()
+            {
+                return reject("funding outpoint already accepted");
+            }
             Ok(json!({
-                "verified": verified,
-                "reason": if verified { Value::Null } else { json!("template verification failed") },
+                "verified": true,
+                "reason": null,
             }))
         }
+    }
+
+    /// Build and broadcast the committed spend of a verified funding outpoint.
+    ///
+    /// Params: [payment_request_id]
+    ///
+    /// Returns: `{ payment_id, tx_hash, state }`
+    #[cfg(feature = "ctv")]
+    pub async fn broadcast_covenant_spend(&self, params: &Value) -> Result<Value, PaymentError> {
+        debug!("RPC: broadcastcovenantspend");
+
+        let payment_request_id = param_str(params, 0).map(String::from).ok_or_else(|| {
+            PaymentError::ProcessingError("Missing 'payment_request_id' parameter".to_string())
+        })?;
+        let state_machine = self.state_machine_memory()?;
+        let PaymentState::CovenantFunded {
+            covenant_proof,
+            funding_txid,
+            funding_vout,
+            ..
+        } = state_machine.get_payment_state(&payment_request_id).await?
+        else {
+            return Err(PaymentError::ProcessingError(
+                "covenant spend requires a verified funding outpoint".to_string(),
+            ));
+        };
+        let Some(issuance) = state_machine.covenant_issuance(&payment_request_id) else {
+            return Err(PaymentError::ProcessingError(
+                "missing local request".to_string(),
+            ));
+        };
+        let Some(api) = state_machine.node_api() else {
+            return Err(PaymentError::ProcessingError("no chain".to_string()));
+        };
+        let context = api.get_ctv_payment_context().await.map_err(|err| {
+            PaymentError::ProcessingError(format!("CTV payment context unavailable: {err}"))
+        })?;
+        if !context.ctv_active {
+            return Err(PaymentError::ProcessingError(
+                "CTV is not active on this node".to_string(),
+            ));
+        }
+        let outpoint = blvm_node::OutPoint {
+            hash: funding_txid,
+            index: funding_vout,
+        };
+        let Some(utxo) = api.get_utxo(&outpoint).await.map_err(|err| {
+            PaymentError::ProcessingError(format!("funding outpoint read failed: {err}"))
+        })?
+        else {
+            return Err(PaymentError::ProcessingError(
+                "missing table coin".to_string(),
+            ));
+        };
+        let merchant_sum = CovenantEngine::require_merchant_outputs(&issuance.merchant_outputs)?;
+        if utxo.value < 0 || (utxo.value as u64) < merchant_sum.saturating_add(issuance.spend_fee) {
+            return Err(PaymentError::ProcessingError(
+                "funding output does not cover merchant outputs and spend fee".to_string(),
+            ));
+        }
+        let tx = CovenantEngine::build_committed_spend(
+            funding_txid,
+            funding_vout,
+            &issuance.merchant_outputs,
+        )?;
+        let engine = CovenantEngine::new();
+        if !engine.verify_transaction_matches_covenant(&tx, &covenant_proof, 0)? {
+            return Err(PaymentError::ProcessingError(
+                "committed spend does not match the stored covenant".to_string(),
+            ));
+        }
+        api.submit_mempool_transaction(tx.clone(), None)
+            .await
+            .map_err(|err| {
+                PaymentError::ProcessingError(format!("submit_mempool_transaction failed: {err}"))
+            })?;
+        let tx_hash = blvm_protocol::block::calculate_tx_id(&tx);
+        state_machine
+            .mark_in_mempool(&payment_request_id, tx_hash)
+            .await?;
+        Ok(json!({
+            "payment_id": payment_request_id,
+            "tx_hash": blvm_node::storage::hashing::hash_to_rpc_hex(&tx_hash),
+            "state": "in_mempool",
+        }))
     }
 
     /// List all payment states
@@ -676,6 +843,8 @@ impl PaymentRpc {
                     PaymentState::ProofCreated { .. } => "proof_created",
                     #[cfg(feature = "ctv")]
                     PaymentState::ProofBroadcast { .. } => "proof_broadcast",
+                    #[cfg(feature = "ctv")]
+                    PaymentState::CovenantFunded { .. } => "covenant_funded",
                     #[cfg(not(feature = "ctv"))]
                     PaymentState::ProofCreated { .. } | PaymentState::ProofBroadcast { .. } => {
                         unreachable!("CTV variants should not exist when CTV feature is disabled")
@@ -721,6 +890,7 @@ impl PaymentRpc {
         }
 
         let state_machine = self.get_state_machine().await?;
+        state_machine.require_ctv_active().await?;
         let vault_engine = state_machine.vault_engine().ok_or_else(|| {
             PaymentError::ProcessingError("Vault engine not available".to_string())
         })?;
@@ -776,6 +946,7 @@ impl PaymentRpc {
         }
 
         let state_machine = self.get_state_machine().await?;
+        state_machine.require_ctv_active().await?;
         let vault_engine = state_machine.vault_engine().ok_or_else(|| {
             PaymentError::ProcessingError("Vault engine not available".to_string())
         })?;
@@ -823,6 +994,7 @@ impl PaymentRpc {
         }
 
         let state_machine = self.get_state_machine().await?;
+        state_machine.require_ctv_active().await?;
         let vault_engine = state_machine.vault_engine().ok_or_else(|| {
             PaymentError::ProcessingError("Vault engine not available".to_string())
         })?;
@@ -919,6 +1091,7 @@ impl PaymentRpc {
         }
 
         let state_machine = self.get_state_machine().await?;
+        state_machine.require_ctv_active().await?;
         let pool_engine = state_machine.pool_engine().ok_or_else(|| {
             PaymentError::ProcessingError("Pool engine not available".to_string())
         })?;
@@ -998,6 +1171,7 @@ impl PaymentRpc {
         }
 
         let state_machine = self.get_state_machine().await?;
+        state_machine.require_ctv_active().await?;
         let pool_engine = state_machine.pool_engine().ok_or_else(|| {
             PaymentError::ProcessingError("Pool engine not available".to_string())
         })?;
@@ -1054,6 +1228,7 @@ impl PaymentRpc {
         }
 
         let state_machine = self.get_state_machine().await?;
+        state_machine.require_ctv_active().await?;
         let pool_engine = state_machine.pool_engine().ok_or_else(|| {
             PaymentError::ProcessingError("Pool engine not available".to_string())
         })?;
@@ -1164,6 +1339,7 @@ impl PaymentRpc {
         }
 
         let state_machine = self.get_state_machine().await?;
+        state_machine.require_ctv_active().await?;
         let congestion_manager = state_machine.congestion_manager().ok_or_else(|| {
             PaymentError::ProcessingError("Congestion manager not available".to_string())
         })?;
@@ -1204,6 +1380,7 @@ impl PaymentRpc {
         }
 
         let state_machine = self.get_state_machine().await?;
+        state_machine.require_ctv_active().await?;
         let congestion_manager = state_machine.congestion_manager().ok_or_else(|| {
             PaymentError::ProcessingError("Congestion manager not available".to_string())
         })?;
@@ -1318,6 +1495,7 @@ impl PaymentRpc {
         debug!("RPC: broadcastbatch");
 
         let state_machine = self.get_state_machine().await?;
+        state_machine.require_ctv_active().await?;
         let congestion_manager = state_machine.congestion_manager().ok_or_else(|| {
             PaymentError::ProcessingError("Congestion manager not available".to_string())
         })?;
@@ -1419,69 +1597,4 @@ fn transaction_matches_outputs(tx: &Transaction, expected_outputs: &[PaymentOutp
     }
 
     true
-}
-
-#[cfg(all(test, feature = "ctv"))]
-mod covenant_proof_tests {
-    use super::*;
-    use crate::engine::covenant::CovenantEngine;
-    use blvm_protocol::payment::PaymentOutput;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn expected_script_selects_one_output_and_a_wide_index_is_an_error() {
-        let engine = CovenantEngine::new();
-        let script_a = vec![0x51];
-        let script_b = hex::decode("0014751e76e8199196d454941c45d1b3a323f1433bd6").unwrap();
-        let proof = engine
-            .create_payment_covenant(
-                "pay",
-                &[
-                    PaymentOutput {
-                        script: script_a.clone(),
-                        amount: Some(51),
-                    },
-                    PaymentOutput {
-                        script: script_b.clone(),
-                        amount: Some(100),
-                    },
-                ],
-                None,
-            )
-            .unwrap();
-        let hex_proof = hex::encode(bincode::serialize(&proof).unwrap());
-        let rpc = PaymentRpc::new();
-        let matched = rpc
-            .verify_covenant_proof(&json!([hex_proof.clone(), 0, 51, hex::encode(&script_a)]))
-            .await
-            .unwrap();
-        assert_eq!(matched["verified"], true);
-
-        let one = engine
-            .create_payment_covenant(
-                "one",
-                &[PaymentOutput {
-                    script: script_a,
-                    amount: Some(51),
-                }],
-                None,
-            )
-            .unwrap();
-        let one_hex = hex::encode(bincode::serialize(&one).unwrap());
-        let missed = rpc
-            .verify_covenant_proof(&json!([one_hex, 0, 51, hex::encode(&script_b)]))
-            .await
-            .unwrap();
-        assert_eq!(missed["verified"], false);
-
-        let wide = rpc
-            .verify_covenant_proof(&json!([
-                hex_proof,
-                4_294_967_296u64,
-                51,
-                hex::encode(script_b)
-            ]))
-            .await;
-        assert!(wide.is_err());
-    }
 }
